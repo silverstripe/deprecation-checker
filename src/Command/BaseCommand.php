@@ -50,8 +50,9 @@ abstract class BaseCommand extends Command
      * Run a CLI command and return the process that ran it.
      *
      * @param int|null $timeout The timeout in seconds or null to disable
+     * @param array<string, string> $env Environment variables to add for the process
      */
-    protected function runCliCommand(string|array $command, ?int $timeout = null): Process
+    protected function runCliCommand(string|array $command, ?int $timeout = null, array $env = []): Process
     {
         if (is_array($command)) {
             $command = implode(' ', $command);
@@ -59,7 +60,7 @@ abstract class BaseCommand extends Command
         $this->output->writeln("Running <info>$command</info>");
         /** @var ProcessHelper $processHelper */
         $processHelper = $this->getHelper('process');
-        $process = Process::fromShellCommandline($command, timeout: $timeout);
+        $process = Process::fromShellCommandline($command, env: $env, timeout: $timeout);
 
         // Handle output with a progress bar unless we're running with `-vvv` aka debug
         // Debug output will explicitly include all output from the process directly to the terminal.

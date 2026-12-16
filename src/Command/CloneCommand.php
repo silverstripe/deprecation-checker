@@ -128,9 +128,13 @@ class CloneCommand extends BaseCommand
             "$recipe:$constraint",
             $dir,
             '--no-interaction',
-            '--prefer-source',
-            '--keep-vcs',
+            '--prefer-dist',
             '--ignore-platform-reqs',
+        ], env: [
+            // Older recipe versions depend on packages with security advisories.
+            // Composer blocks those packages by default, so turn off advisory blocking only.
+            // Other policies, such as malware blocking, stay on.
+            'COMPOSER_POLICY_ADVISORIES_BLOCK' => '0',
         ]);
         if (!$process->isSuccessful()) {
             throw new RuntimeException("Failed to clone '$recipe:$constraint' into $dir: {$process->getErrorOutput()}");
