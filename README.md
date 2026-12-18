@@ -34,9 +34,3 @@ This tool uses the `composer` binary on your machine directly, so you shouldn't 
 - This tool doesn't check YAML files for changes to default values or file/fragment names even through these are in our [definition of public API](https://docs.silverstripe.org/en/project_governance/public_api/)
 - This tool doesn't check calls to `$this->extend()` even though this is in our [definition of public API](https://docs.silverstripe.org/en/project_governance/public_api/)
 - It's not feasible to get config from `get_extra_config()` for comparing.
-- The parsing library used doesn't:
-  - Evaluate some types correctly to FQCN due to https://github.com/code-lts/doctum/issues/76
-  - Pick up on [enums](https://www.php.net/manual/en/language.types.enumerations.php)
-  - Pick up on globally-scoped consts
-  - Handle types on constants
-  - Detect the `readonly` keyword for classes and properties. It does detect `@readonly` in PHPDocs though.

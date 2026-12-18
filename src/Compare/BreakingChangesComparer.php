@@ -2,30 +2,19 @@
 
 namespace SilverStripe\DeprecationChecker\Compare;
 
-use Doctum\Project;
-use Doctum\Reflection\ClassReflection;
-use Doctum\Reflection\ConstantReflection;
-use Doctum\Reflection\FunctionReflection;
-use Doctum\Reflection\HintReflection;
-use Doctum\Reflection\MethodReflection;
-use Doctum\Reflection\ParameterReflection;
-use Doctum\Reflection\PropertyReflection;
-use Doctum\Reflection\Reflection;
-use Doctum\Version\Version;
 use InvalidArgumentException;
 use LogicException;
-use PhpParser\JsonDecoder;
-use PhpParser\Node;
-use PhpParser\Node\Expr\Array_;
-use PhpParser\Node\Expr\BinaryOp\Concat;
-use PhpParser\Node\Expr\ClassConstFetch;
-use PhpParser\Node\Expr\ConstFetch;
-use PhpParser\Node\Expr\UnaryMinus;
-use PhpParser\Node\Scalar\DNumber;
-use PhpParser\Node\Scalar\LNumber;
-use PhpParser\Node\Scalar\MagicConst\Class_;
-use PhpParser\Node\Scalar\String_;
 use SilverStripe\DeprecationChecker\Command\CloneCommand;
+use SilverStripe\DeprecationChecker\Model\Api;
+use SilverStripe\DeprecationChecker\Model\ClassLikeApi;
+use SilverStripe\DeprecationChecker\Model\ConstantApi;
+use SilverStripe\DeprecationChecker\Model\EnumCaseApi;
+use SilverStripe\DeprecationChecker\Model\FunctionApi;
+use SilverStripe\DeprecationChecker\Model\GlobalConstantApi;
+use SilverStripe\DeprecationChecker\Model\MethodApi;
+use SilverStripe\DeprecationChecker\Model\ParameterApi;
+use SilverStripe\DeprecationChecker\Model\PropertyApi;
+use SilverStripe\DeprecationChecker\Parse\CodeBase;
 use Symfony\Component\Console\Output\OutputInterface;
 
 /**
@@ -101,53 +90,55 @@ class BreakingChangesComparer
     /**
      * Compare the API in two versions of the same project and find API breaking changes.
      */
-    public function compare(Project $project): void
+    public function compare(CodeBase $from, CodeBase $to): void
     {
-        $fromProject = $project;
-        $fromProject->switchVersion(new Version(BreakingChangesComparer::FROM));
-        $toProject = clone $project;
-        $toProject->switchVersion(new Version(BreakingChangesComparer::TO));
-
         // Compare global functions that are provided in Silverstripe CMS code
-        $functionsTo = $this->getFunctionsByName($toProject);
-        foreach ($this->getFunctionsByName($fromProject) as $functionName => $functionInfo) {
+        foreach ($from->getFunctions() as $functionName => $functionInfo) {
             // Note the index of this array isn't the function name, unlike with classes and interfaces.
-            $this->checkGlobalFunction($functionInfo->getName(), $functionInfo, $functionsTo[$functionName] ?? null);
+            $this->checkGlobalFunction($functionInfo->getName(), $functionInfo, $to->getFunction($functionName));
         }
-        // Free up some memory
-        unset($functionsTo);
 
-        // Compare classes and traits that are provided in Silverstripe CMS code
-        $classesTo = $toProject->getProjectClasses();
-        /** @var ClassReflection $classInfo */
-        foreach ($fromProject->getProjectClasses() as $className => $classInfo) {
-            $this->checkClass($className, $classInfo, $classesTo[$className] ?? null);
+        // Compare global constants that are provided in Silverstripe CMS code
+        foreach ($from->getConstants() as $constantName => $constantInfo) {
+            $this->checkGlobalConstant($constantName, $constantInfo, $to->getConstant($constantName));
         }
-        // Free up some memory
-        unset($classesTo);
 
-        // Compare interfaces that are provided in Silverstripe CMS code
-        $interfacesTo = $toProject->getProjectInterfaces();
-        /** @var ClassReflection $interfaceInfo */
-        foreach ($fromProject->getProjectInterfaces() as $interfaceName => $interfaceInfo) {
-            $this->checkClass($interfaceName, $interfaceInfo, $interfacesTo[$interfaceName] ?? null);
+        // Compare classes, interfaces, traits, and enums that are provided in Silverstripe CMS code
+        foreach ($from->getClassLikes() as $className => $classInfo) {
+            $this->checkClass($className, $classInfo, $to->getClass($className));
         }
-        // Free up some memory
-        unset($interfacesTo);
     }
 
     /**
-     * Get an associative array of functions, since Project::getProjectFunctions() is uniquely 0-indexed.
+     * Check for API breaking changes in a globally-scoped constant.
+     * Checks include:
+     * - API existed but was removed
+     * - API wasn't internal but now is
      *
-     * @return array<string, FunctionReflection>
+     * Also includes checking for actions that need to happen e.g. if the constant wasn't deprecated.
      */
-    private function getFunctionsByName(Project $project): array
-    {
-        $functions = [];
-        foreach ($project->getProjectFunctions() as $function) {
-            $functions[$function->getName()] = $function;
-        }
-        return $functions;
+    private function checkGlobalConstant(
+        string $name,
+        GlobalConstantApi $constantFrom,
+        ?GlobalConstantApi $constantTo
+    ): void {
+        $this->output->writeln("Checking globally-scoped constant $name", OutputInterface::VERBOSITY_VERY_VERBOSE);
+        $fileFrom = $constantFrom->getFile();
+        $module = $this->getModuleForFile($fileFrom);
+        $dataFrom = [
+            'name' => $name,
+            'file' => $fileFrom,
+            'class' => null,
+            'apiType' => 'constant',
+        ];
+        $dataTo = [
+            'name' => $name,
+            'file' => $constantTo?->getFile(),
+            'class' => null,
+            'apiType' => 'constant',
+        ];
+
+        $this->checkForMissingApi($name, $constantFrom, $constantTo, $dataFrom, $dataTo, $module);
     }
 
     /**
@@ -163,8 +154,8 @@ class BreakingChangesComparer
      */
     private function checkGlobalFunction(
         string $name,
-        FunctionReflection $functionFrom,
-        ?FunctionReflection $functionTo
+        FunctionApi $functionFrom,
+        ?FunctionApi $functionTo
     ): void {
         $this->output->writeln("Checking globally-scoped function $name", OutputInterface::VERBOSITY_VERY_VERBOSE);
         $fileFrom = $functionFrom->getFile();
@@ -202,32 +193,24 @@ class BreakingChangesComparer
     }
 
     /**
-     * Check for API breaking changes in a class, interface, or trait.
-     * NOTE: The underlying library we're using doesn't support enum yet.
+     * Check for API breaking changes in a class, interface, trait, or enum.
      * Checks include:
      * - API existed but was removed
      * - API wasn't internal but now is
      * - API changed type (e.g. was a class but became an interface)
+     * - API no longer extends a parent class or implements an interface
+     * - Enum changed its backing type
      * - API became abstract
      * - API became final
      *
-     * Additional checks are done against constants, properties, and methods.
+     * Additional checks are done against enum cases, constants, properties, and methods.
      *
      * Also includes checking for actions that need to happen e.g. if the class wasn't deprecated.
      */
-    private function checkClass(string $fqcn, ClassReflection $classFrom, ?ClassReflection $classTo): void
+    private function checkClass(string $fqcn, ClassLikeApi $classFrom, ?ClassLikeApi $classTo): void
     {
-        $apiTypeFrom = match ($classFrom->getCategoryId()) {
-            1 => 'class',
-            2 => 'interface',
-            3 => 'trait',
-        };
-        $apiTypeTo = match ($classTo?->getCategoryId()) {
-            1 => 'class',
-            2 => 'interface',
-            3 => 'trait',
-            default => null,
-        };
+        $apiTypeFrom = $classFrom->getKind();
+        $apiTypeTo = $classTo?->getKind();
         $this->output->writeln("Checking $apiTypeFrom $fqcn", OutputInterface::VERBOSITY_VERY_VERBOSE);
 
         $fileFrom = $classFrom->getFile();
@@ -256,11 +239,17 @@ class BreakingChangesComparer
         $this->checkForSignatureChanges($classFrom, $classTo, $dataTo, $module);
 
         // Class-like has changed what type of class-like it is (e.g. from class to interface)
-        if ($classFrom->getCategoryId() !== $classTo->getCategoryId()) {
+        if ($classFrom->getKind() !== $classTo->getKind()) {
             $this->breakingChanges[$module]['type'][$type][$fqcn] = [
+                ...$dataTo,
                 BreakingChangesComparer::FROM => $apiTypeFrom,
                 BreakingChangesComparer::TO => $apiTypeTo,
             ];
+        } else {
+            $this->checkAncestors($classFrom, $classTo, $dataTo, $module);
+            if ($classFrom->getKind() === ClassLikeApi::KIND_ENUM) {
+                $this->checkEnum($classFrom, $classTo, $dataTo, $module);
+            }
         }
 
         if ($classFrom->isReadOnly() !== $classTo->isReadOnly()) {
@@ -281,55 +270,204 @@ class BreakingChangesComparer
     }
 
     /**
+     * Check for parent classes and interfaces that the class-like had but no longer has.
+     * Report each loss once, on the class-like that dropped the direct parent or interface.
+     * Classes that inherit from that class-like are not reported.
+     * Each entry says if the lost parent or interface was also the source of other lost interfaces.
+     */
+    private function checkAncestors(ClassLikeApi $classFrom, ClassLikeApi $classTo, array $dataTo, string $module): void
+    {
+        if ($classFrom->getKind() === ClassLikeApi::KIND_TRAIT) {
+            return;
+        }
+        $ref = $this->getRefFromReflection($classFrom);
+        $ancestors = [
+            'extends' => [$classFrom->getParentNames(), $classTo->getParentNames()],
+            'implements' => [$classFrom->getInterfaceNames(), $classTo->getInterfaceNames()],
+        ];
+        foreach ($ancestors as $changeType => [$namesFrom, $namesTo]) {
+            foreach ($namesFrom as $name) {
+                if ($this->namesContain($namesTo, $name) || $this->isLossReportedElsewhere($classFrom, $classTo, $name)) {
+                    continue;
+                }
+                $this->breakingChanges[$module][$changeType]['class']["$ref:$name"] = [
+                    ...$dataTo,
+                    'ancestor' => $name,
+                    'losesInterfaces' => $this->losesInterfacesOf($classFrom, $classTo, $name),
+                ];
+            }
+        }
+    }
+
+    /**
+     * Check if losing an ancestor needs no report on this class-like. That is the case if:
+     * - the ancestor was internal in "from"
+     * - the ancestor was removed from the code base
+     * - the class-like lost a direct parent or interface that had the ancestor in "from"
+     * - a direct parent or interface had the ancestor in "from". In "to", it is gone from the code base or no longer has the ancestor
+     *
+     * The last two rules skip internal direct ancestors, because changes to internal classes are not reported.
+     */
+    private function isLossReportedElsewhere(ClassLikeApi $classFrom, ClassLikeApi $classTo, string $ancestor): bool
+    {
+        $codeBaseTo = $classTo->getCodeBase();
+        $ancestorFrom = $classFrom->getCodeBase()->getClass($ancestor);
+        if ($ancestorFrom?->isInternal() || ($ancestorFrom !== null && $codeBaseTo->getClass($ancestor) === null)) {
+            return true;
+        }
+        $directAncestors = array_filter([$classFrom->getParent(), ...array_values($classFrom->getInterfaces())]);
+        $directNamesTo = [...$classTo->getParentNames(), ...$classTo->getInterfaceNames()];
+        foreach ($directAncestors as $directFrom) {
+            if ($directFrom->isInternal() || !$this->hasAncestorNamed($directFrom, $ancestor)) {
+                continue;
+            }
+            // The class-like dropped this direct ancestor.
+            if (!$this->namesContain($directNamesTo, $directFrom->getName())) {
+                return true;
+            }
+            $directTo = $codeBaseTo->getClass($directFrom->getName());
+            if ($directTo === null || !$this->hasAncestorNamed($directTo, $ancestor)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Check if the lost ancestor was the source of other interfaces that the class-like lost.
+     * Internal interfaces are ignored.
+     */
+    private function losesInterfacesOf(ClassLikeApi $classFrom, ClassLikeApi $classTo, string $ancestor): bool
+    {
+        $codeBaseFrom = $classFrom->getCodeBase();
+        $ancestorFrom = $codeBaseFrom->getClass($ancestor);
+        if ($ancestorFrom === null) {
+            return false;
+        }
+        foreach ($classFrom->getInterfaceNames() as $interfaceName) {
+            if ($this->namesContain($classTo->getInterfaceNames(), $interfaceName)) {
+                continue;
+            }
+            if ($codeBaseFrom->getClass($interfaceName)?->isInternal()) {
+                continue;
+            }
+            if ($this->namesContain($ancestorFrom->getInterfaceNames(), $interfaceName)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Check if a parent class or interface of the class-like has this name.
+     */
+    private function hasAncestorNamed(ClassLikeApi $class, string $name): bool
+    {
+        return $this->namesContain([...$class->getParentNames(), ...$class->getInterfaceNames()], $name);
+    }
+
+    /**
+     * Check if a list of class names has this name. Class names are case-insensitive.
+     *
+     * @param string[] $names
+     */
+    private function namesContain(array $names, string $name): bool
+    {
+        return in_array(strtolower($name), array_map('strtolower', $names), true);
+    }
+
+    /**
+     * Check for API breaking changes that are specific to enums: backing type and cases.
+     */
+    private function checkEnum(ClassLikeApi $enumFrom, ClassLikeApi $enumTo, array $dataTo, string $module): void
+    {
+        if ($enumFrom->getBackingType() !== $enumTo->getBackingType()) {
+            $this->breakingChanges[$module]['backingType']['class'][$enumFrom->getName()] = [
+                ...$dataTo,
+                BreakingChangesComparer::FROM => $enumFrom->getBackingType(),
+                BreakingChangesComparer::TO => $enumTo->getBackingType(),
+            ];
+        }
+        foreach ($enumFrom->getCases() as $caseName => $case) {
+            $this->checkEnumCase($caseName, $case, $enumTo->getCases()[$caseName] ?? null, $module);
+        }
+    }
+
+    /**
+     * Check for API breaking changes in an enum case.
+     * Checks include:
+     * - API existed but was removed
+     * - API wasn't internal but now is
+     * - API changed backing value
+     *
+     * Also includes checking for actions that need to happen e.g. if the case wasn't deprecated.
+     */
+    private function checkEnumCase(string $name, EnumCaseApi $caseFrom, ?EnumCaseApi $caseTo, string $module): void
+    {
+        $this->output->writeln("Checking enum case $name", OutputInterface::VERBOSITY_VERY_VERBOSE);
+        $classFrom = $caseFrom->getClass();
+        $dataFrom = [
+            'name' => $name,
+            'file' => $classFrom->getFile(),
+            'class' => $classFrom->getName(),
+            'apiType' => 'enum case',
+        ];
+        $dataTo = [
+            ...$dataFrom,
+            'file' => $caseTo?->getClass()->getFile(),
+        ];
+
+        if ($this->checkForMissingApi($name, $caseFrom, $caseTo, $dataFrom, $dataTo, $module)) {
+            return;
+        }
+
+        if ($caseFrom->getEvaluatedValue() !== $caseTo->getEvaluatedValue()) {
+            $this->breakingChanges[$module]['value']['case'][$this->getRefFromReflection($caseFrom)] = [
+                ...$dataTo,
+                BreakingChangesComparer::FROM => $caseFrom->getValue(),
+                BreakingChangesComparer::TO => $caseTo->getValue(),
+            ];
+        }
+    }
+
+    /**
      * Add public methods and configuration from extensions.
      * API in extensions that are applied to an extension directly in the class are considered part of that class's API.
      */
-    private function addApiFromExtensions(?ClassReflection $class, array $data, string $module): void
+    private function addApiFromExtensions(?ClassLikeApi $class, array $data, string $module): void
     {
         $classProperties = $class?->getProperties();
         foreach ($this->getExtensions($class, $data, $module) as $extension) {
             // Add public methods and config properties if the class doesn't have them already.
-            /** @var MethodReflection $method */
             foreach ($extension->getMethods(true) as $method) {
-                if ($method->isPublic() && !$class->getMethod($method->getName())) {
-                    $extensionMethod = ExtensionMethodReflection::fromArray($class->getProject(), $method->toArray());
-                    $extensionMethod->setExtensionClass($extension);
-                    $class->addMethod($extensionMethod);
+                if ($method->getVisibility() === 'public' && !$class->getMethod($method->getName())) {
+                    $class->addExtensionMethod($method, $extension);
                 }
             }
-            /** @var PropertyReflection $method */
             foreach ($extension->getProperties(true) as $property) {
                 if ($this->propertyIsConfig($property) && !array_key_exists($property->getName(), $classProperties)) {
-                    $extensionConfig = ExtensionConfigReflection::fromArray($class->getProject(), $property->toArray());
-                    $extensionConfig->setExtensionClass($extension);
-                    $class->addProperty($extensionConfig);
+                    $class->addExtensionProperty($property, $extension);
                 }
             }
         }
     }
 
     /**
-     * Get class reflection for all extensions that are explicitly applied to a class.
-     * @return array<string, ClassReflection>
+     * Get all extensions that are explicitly applied to a class.
+     * @return array<string, ClassLikeApi>
      */
-    private function getExtensions(?ClassReflection $class, array $data, string $module): array
+    private function getExtensions(?ClassLikeApi $class, array $data, string $module): array
     {
         $extensions = [];
-        /** @var PropertyReflection $extensionsProperty */
         $extensionsProperty = $class?->getProperties()['extensions'] ?? null;
         if (!$extensionsProperty) {
             return [];
         }
         $type = $this->getTypeFromReflection($class);
         $ref = $this->getRefFromReflection($class);
-        $extensionsRawValue = $extensionsProperty->getDefault();
-        if (empty($extensionsRawValue['items'])) {
-            return [];
-        }
-        foreach ($extensionsRawValue['items'] ?? [] as $extensionRaw) {
-            $value = $extensionRaw['value'];
-            // This is the type for PhpParser\Node\Expr\ClassConstFetch i.e. SomeClass::class
-            if ($value['nodeType'] !== 'Expr_ClassConstFetch') {
+        foreach (DefaultValues::extensionClasses($extensionsProperty->getDefaultNode()) as $extensionFQCN) {
+            // Null means the item isn't SomeClass::class
+            if ($extensionFQCN === null) {
                 if (!empty($data)) {
                     $this->actionsToTake[$module][BreakingChangesComparer::ACTION_DEPRECATE][$type][$ref] = [
                         ...$data,
@@ -338,9 +476,7 @@ class BreakingChangesComparer
                 }
                 continue;
             }
-            // Get reflection object for the extension class
-            $extensionFQCN = implode('\\', $value['class']['parts']);
-            $extension = $class->getProject()->getClass($extensionFQCN);
+            $extension = $class->getCodeBase()->getClass($extensionFQCN);
             if (!$this->apiExists($extension)) {
                 if (!empty($data)) {
                     $this->actionsToTake[$module][BreakingChangesComparer::ACTION_DEPRECATE][$type][$ref] = [
@@ -358,8 +494,8 @@ class BreakingChangesComparer
     /**
      * Check for API breaking changes in all constants for a class.
      *
-     * @param array<string,ConstantReflection> $constsFrom
-     * @param array<string,ConstantReflection> $constsTo
+     * @param array<string,ConstantApi> $constsFrom
+     * @param array<string,ConstantApi> $constsTo
      */
     private function checkConstants(string $className, array $constsFrom, array $constsTo, string $module): void
     {
@@ -392,12 +528,11 @@ class BreakingChangesComparer
      */
     private function checkConstant(
         string $name,
-        ConstantReflection $constFrom,
-        ?ConstantReflection $constTo,
+        ConstantApi $constFrom,
+        ?ConstantApi $constTo,
         string $module
     ): void {
         $this->output->writeln("Checking constant $name", OutputInterface::VERBOSITY_VERY_VERBOSE);
-        /** @var ClassReflection|null $classFrom */
         $classFrom = $constFrom->getClass();
         $fileFrom = $classFrom?->getFile() ?? null;
         $dataFrom = [
@@ -406,7 +541,6 @@ class BreakingChangesComparer
             'class' => $classFrom?->getName(),
             'apiType' => 'constant',
         ];
-        /** @var ClassReflection|null $classTo */
         $classTo = $constTo?->getClass();
         $fileTo = $classTo?->getFile() ?? null;
         $dataTo = [
@@ -430,8 +564,8 @@ class BreakingChangesComparer
     /**
      * Check for API breaking changes in all properties for a class.
      *
-     * @param array<string,PropertyReflection> $propertiesFrom
-     * @param array<string,PropertyReflection> $propertiesTo
+     * @param array<string,PropertyApi> $propertiesFrom
+     * @param array<string,PropertyApi> $propertiesTo
      */
     private function checkProperties(string $className, array $propertiesFrom, array $propertiesTo, string $module): void
     {
@@ -458,20 +592,22 @@ class BreakingChangesComparer
      * - API wasn't internal but now is
      * - API changed type
      * - API changed visibility
+     * - API changed write visibility
+     * - API changed whether it's static
+     * - API changed whether it's read-only
      * - API became final
      *
      * Also includes checking for actions that need to happen e.g. if the const wasn't deprecated.
      */
     private function checkProperty(
         string $name,
-        PropertyReflection $propertyFrom,
-        ?PropertyReflection $propertyTo,
+        PropertyApi $propertyFrom,
+        ?PropertyApi $propertyTo,
         string $module
     ): void {
         $this->output->writeln("Checking property $name", OutputInterface::VERBOSITY_VERY_VERBOSE);
         $type = $this->getTypeFromReflection($propertyFrom);
         $ref = $this->getRefFromReflection($propertyFrom);
-        /** @var ClassReflection|null $classFrom */
         $classFrom = $propertyFrom->getClass();
         $fileFrom = $classFrom?->getFile() ?? null;
         $dataFrom = [
@@ -480,7 +616,6 @@ class BreakingChangesComparer
             'class' => $classFrom?->getName(),
             'apiType' => $this->propertyIsConfig($propertyFrom) ? 'config' : 'property',
         ];
-        /** @var ClassReflection|null $classTo */
         $classTo = $propertyTo?->getClass();
         $fileTo = $classTo?->getFile() ?? null;
         $dataTo = [
@@ -500,12 +635,25 @@ class BreakingChangesComparer
 
         $this->checkForSignatureChanges($propertyFrom, $propertyTo, $dataTo, $module);
 
-        // Check if readonly changes
+        // Skip config properties. Changes to them are reported as config changes.
+        if ($propertyFrom->isStatic() !== $propertyTo->isStatic()
+            && !$this->propertyIsConfig($propertyFrom)
+            && !$this->propertyIsConfig($propertyTo)
+        ) {
+            $this->breakingChanges[$module]['static'][$type][$ref] = [
+                ...$dataTo,
+                'isNow' => $propertyTo->isStatic(),
+            ];
+        }
+
         if ($propertyFrom->isReadOnly() !== $propertyTo->isReadOnly()) {
             $this->breakingChanges[$module]['readonly'][$type][$ref] = [
                 ...$dataTo,
                 'isNow' => $propertyTo->isReadOnly(),
             ];
+        } else {
+            // A readonly change is already reported. It changes the write rules, so skip the write visibility check.
+            $this->checkWriteVisibility($propertyFrom, $propertyTo, $dataTo, $type, $ref, $module);
         }
 
         // Skip checking value changes for database fields and relations.
@@ -519,8 +667,8 @@ class BreakingChangesComparer
         // Check for changes to the default value of configuration property
         if ($this->propertyIsConfig($propertyFrom)) {
             // Compare the values as strings or arrays as that's much easier
-            $propertyValueFrom = $this->getDefaultValue($propertyFrom->getDefault(), $classFrom);
-            $propertyValueTo = $this->getDefaultValue($propertyTo->getDefault(), $classTo);
+            $propertyValueFrom = DefaultValues::forProperty($propertyFrom->getDefaultNode(), $classFrom->getName());
+            $propertyValueTo = DefaultValues::forProperty($propertyTo->getDefaultNode(), $classTo->getName());
             if ($this->defaultValuesDiffer($propertyValueFrom, $propertyValueTo)) {
                 if (is_array($propertyValueFrom) && is_array($propertyValueTo)) {
                     $this->breakingChanges[$module]['default-array'][$type][$ref] = $dataTo;
@@ -550,12 +698,38 @@ class BreakingChangesComparer
     }
 
     /**
+     * Check if the write visibility of a property changed.
+     * Properties without asymmetric visibility are skipped, because their visibility change is already reported.
+     */
+    private function checkWriteVisibility(
+        PropertyApi $propertyFrom,
+        PropertyApi $propertyTo,
+        array $dataTo,
+        string $type,
+        string $ref,
+        string $module
+    ): void {
+        if ($propertyFrom->getWriteVisibility() === '' && $propertyTo->getWriteVisibility() === '') {
+            return;
+        }
+        $writeFrom = $propertyFrom->getEffectiveWriteVisibility();
+        $writeTo = $propertyTo->getEffectiveWriteVisibility();
+        if ($writeFrom !== $writeTo) {
+            $this->breakingChanges[$module]['writeVisibility'][$type][$ref] = [
+                ...$dataTo,
+                BreakingChangesComparer::FROM => $writeFrom,
+                BreakingChangesComparer::TO => $writeTo,
+            ];
+        }
+    }
+
+    /**
      * Check for API breaking changes in all methods for a class.
      *
-     * @param array<string,MethodReflection> $methodsFrom
-     * @param array<string,MethodReflection> $methodsTo
+     * @param array<string,MethodApi> $methodsFrom
+     * @param array<string,MethodApi> $methodsTo
      */
-    private function checkMethods(string $className, array $methodsFrom, array $methodsTo, ClassReflection $classTo, string $module): void
+    private function checkMethods(string $className, array $methodsFrom, array $methodsTo, ClassLikeApi $classTo, string $module): void
     {
         // Compare methods that have the same name in both versions or removed in the new one
         foreach ($methodsFrom as $methodName => $method) {
@@ -590,8 +764,8 @@ class BreakingChangesComparer
      */
     private function checkMethod(
         string $name,
-        MethodReflection $methodFrom,
-        ?MethodReflection $methodTo,
+        MethodApi $methodFrom,
+        ?MethodApi $methodTo,
         string $module
     ): void {
         $this->output->writeln("Checking method $name", OutputInterface::VERBOSITY_VERY_VERBOSE);
@@ -648,7 +822,7 @@ class BreakingChangesComparer
     /**
      * Check for API breaking changes in db field and relational configuration defined on the class or explicit extensions
      */
-    private function checkDbFieldsAndRelations(string $fqcn, ClassReflection $classFrom, ClassReflection $classTo, string $module): void
+    private function checkDbFieldsAndRelations(string $fqcn, ClassLikeApi $classFrom, ClassLikeApi $classTo, string $module): void
     {
         $baseRef = $this->getRefFromReflection($classFrom);
 
@@ -775,7 +949,7 @@ class BreakingChangesComparer
             if ($fromMultiRelational !== $toMultiRelational) {
                 $this->breakingChanges[$module]['multirelational'][$type][$ref] = [
                     ...$data,
-                    // $toMultiRelational is probably a string due to the way getDefaultValue() works
+                    // DefaultValues::forProperty() gives constants such as true as strings
                     'isNow' => filter_var($toMultiRelational, FILTER_VALIDATE_BOOL),
                 ];
             }
@@ -847,7 +1021,7 @@ class BreakingChangesComparer
     /**
      * Get the value of an array config property, such as `$db` or `$has_one`
      */
-    private function getArrayConfigValue(ClassReflection $class, string $property, string $module)
+    private function getArrayConfigValue(ClassLikeApi $class, string $property, string $module)
     {
         $properties = [];
         $extensions = $this->getExtensions($class, [], $module);
@@ -858,12 +1032,11 @@ class BreakingChangesComparer
         $properties[] = $class->getProperties(true)[$property] ?? null;
 
         $value = [];
-        /** @var PropertyReflection $property */
         foreach (array_filter($properties) as $property) {
             if (!$this->propertyIsConfig($property)) {
                 continue;
             }
-            $value = array_merge($value, $this->getDefaultValue($property->getDefault(), $class));
+            $value = array_merge($value, DefaultValues::forProperty($property->getDefaultNode(), $class->getName()));
         }
         return $value;
     }
@@ -871,8 +1044,8 @@ class BreakingChangesComparer
     /**
      * Check for API breaking changes in all parameters for a function or method.
      *
-     * @param array<string,ParameterReflection> $parametersFrom
-     * @param array<string,ParameterReflection> $parametersTo
+     * @param array<string,ParameterApi> $parametersFrom
+     * @param array<string,ParameterApi> $parametersTo
      */
     private function checkParameters(array $parametersFrom, array $parametersTo, string $module): void
     {
@@ -898,30 +1071,13 @@ class BreakingChangesComparer
             $type ??= $this->getTypeFromReflection($newParam);
             $this->breakingChanges[$module]['new'][$type][$ref] = [
                 'name' => $paramName,
-                'hint' => $this->getHintStringWithFQCN($newParam->getHint(), $newParam->isIntersectionType()),
-                // Because of https://github.com/code-lts/doctum/issues/76 we can't always rely on the FQCN resolution above.
-                'hintOrig' => $newParam->getHintAsString(),
+                'hint' => $newParam->getType(),
                 'function' => $newParam->getFunction()?->getName(),
                 'method' => $newParam->getMethod()?->getName(),
-                'class' => $this->getClassFromParam($newParam)?->getName(),
+                'class' => $newParam->getClass()?->getName(),
                 'apiType' => 'parameter',
             ];
         }
-    }
-
-    /**
-     * Get the class a parameter belongs to, if there is one.
-     */
-    private function getClassFromParam(?ParameterReflection $reflection): ?ClassReflection
-    {
-        if (!$reflection) {
-            return null;
-        }
-        // Internally the reflection calls `$this->method->getClass()` - so if there's no method we get an error.
-        if (!$reflection->getMethod()) {
-            return null;
-        }
-        return $reflection->getClass();
     }
 
     /**
@@ -935,13 +1091,12 @@ class BreakingChangesComparer
      */
     private function checkParameter(
         string $name,
-        ParameterReflection $parameterFrom,
-        ?ParameterReflection $parameterTo,
+        ParameterApi $parameterFrom,
+        ?ParameterApi $parameterTo,
         string $module
     ): void {
         $this->output->writeln("Checking parameter $name", OutputInterface::VERBOSITY_VERY_VERBOSE);
-        // The getClass() method will check against the method, so we have to check if the method's there or not first.
-        $classFrom = $this->getClassFromParam($parameterFrom);
+        $classFrom = $parameterFrom->getClass();
         $fileFrom = $classFrom ? $classFrom->getFile() : $parameterFrom->getFunction()?->getFile();
         $type = $this->getTypeFromReflection($parameterFrom);
         $dataFrom = [
@@ -952,7 +1107,7 @@ class BreakingChangesComparer
             'class' => $classFrom?->getName(),
             'apiType' => 'parameter',
         ];
-        $classTo = $this->getClassFromParam($parameterTo);
+        $classTo = $parameterTo?->getClass();
         $fileTo = $classTo ? $classTo->getFile() : $parameterTo?->getFunction()?->getFile();
         $dataTo = [
             'name' => $name,
@@ -975,15 +1130,10 @@ class BreakingChangesComparer
         // Check for type changes
         $ref = $this->getRefFromReflection($parameterTo);
         if ($this->paramHintChanged($parameterFrom, $parameterTo)) {
-            $isIntersectionTypeFrom = method_exists($parameterFrom, 'isIntersectionType') ? $parameterFrom->isIntersectionType() : false;
-            $isIntersectionTypeTo = method_exists($parameterTo, 'isIntersectionType') ? $parameterTo->isIntersectionType() : false;
             $this->breakingChanges[$module]['type'][$type][$ref] = [
                 ...$dataTo,
-                BreakingChangesComparer::FROM => $this->getHintStringWithFQCN($parameterFrom->getHint(), $isIntersectionTypeFrom),
-                BreakingChangesComparer::TO => $this->getHintStringWithFQCN($parameterTo->getHint(), $isIntersectionTypeTo),
-                // Because of https://github.com/code-lts/doctum/issues/76 we can't always rely on the FQCN resolution above.
-                BreakingChangesComparer::FROM . 'Orig' => $parameterFrom->getHintAsString(),
-                BreakingChangesComparer::TO . 'Orig' => $parameterTo->getHintAsString(),
+                BreakingChangesComparer::FROM => $parameterFrom->getType(),
+                BreakingChangesComparer::TO => $parameterTo->getType(),
             ];
         }
 
@@ -997,10 +1147,10 @@ class BreakingChangesComparer
         }
 
         // Changed whether it's variable-length (preceded with `...`) or not
-        if ($parameterFrom->getVariadic() !== $parameterTo->getVariadic()) {
+        if ($parameterFrom->isVariadic() !== $parameterTo->isVariadic()) {
             $this->breakingChanges[$module]['variadic'][$type][$ref] = [
                 ...$dataTo,
-                'isNow' => $parameterTo->getVariadic(),
+                'isNow' => $parameterTo->isVariadic(),
             ];
         }
 
@@ -1025,47 +1175,48 @@ class BreakingChangesComparer
     /**
      * Check if the type hint of a paramater has changed or not.
      */
-    private function paramHintChanged(ParameterReflection $parameterFrom, ?ParameterReflection $parameterTo)
+    private function paramHintChanged(ParameterApi $parameterFrom, ?ParameterApi $parameterTo): bool
     {
+        $typeFrom = $parameterFrom->getType();
+        $typeTo = $parameterTo->getType();
         // No change
-        if ($parameterFrom->getHintAsString() === $parameterTo->getHintAsString()) {
+        if ($typeFrom === $typeTo) {
             return false;
         }
 
         // `string $something = null` is the same as `?string $something = null`
         // But don't ignore if the `string` part changes - i.e. `?string` and `?int` are not the same!
-        if (($parameterFrom->getDefault() === 'null' || $this->hintIsNullable($parameterFrom->getHint()))
-            || ($parameterTo->getDefault() === 'null' || $this->hintIsNullable($parameterTo->getHint()))
-        ) {
-            $fromNoNull = [];
-            $toNoNull = [];
-            foreach ($parameterFrom->getHint() as $hintReflection) {
-                if ($hintReflection->getName() !== 'null') {
-                    $fromNoNull[] = $hintReflection->getName();
-                }
-            }
-            foreach ($parameterTo->getHint() as $hintReflection) {
-                if ($hintReflection->getName() !== 'null') {
-                    $toNoNull[] = $hintReflection->getName();
-                }
-            }
-            return $fromNoNull !== $toNoNull;
+        if ($this->isNullableParam($parameterFrom) || $this->isNullableParam($parameterTo)) {
+            return $this->typeWithoutNull($typeFrom) !== $this->typeWithoutNull($typeTo);
         }
 
         return true;
     }
 
     /**
-     * Check if a type hint is nullable or not.
+     * Check if a parameter accepts null, either because of its type or because null is its default.
      */
-    private function hintIsNullable(array $hintArray): bool
+    private function isNullableParam(ParameterApi $parameter): bool
     {
-        foreach ($hintArray as $hint) {
-            if ((string) $hint->getName() === 'null') {
-                return true;
+        // Defaults are printed as written, so null can be in any case.
+        return strtolower((string) $parameter->getDefault()) === 'null'
+            || in_array('null', explode('|', $parameter->getType()), true);
+    }
+
+    /**
+     * Get the parts of a type, in order, without null.
+     *
+     * @return string[]
+     */
+    private function typeWithoutNull(string $type): array
+    {
+        $parts = [];
+        foreach (explode('|', $type) as $part) {
+            if ($part !== 'null') {
+                $parts[] = $part;
             }
         }
-        return false;
+        return $parts;
     }
 
     /**
@@ -1098,15 +1249,15 @@ class BreakingChangesComparer
      */
     private function checkForMissingApi(
         string $name,
-        Reflection $reflectionFrom,
-        ?Reflection $reflectionTo,
+        Api $reflectionFrom,
+        ?Api $reflectionTo,
         array $dataFrom,
         array $dataTo,
         string $module
     ): bool {
         // Skip check if the old version came from an extension.
         // It'll be checked against the extension itself instead.
-        if ($reflectionFrom instanceof ExtensionReflection) {
+        if ($reflectionFrom->getExtensionClass() !== null) {
             return true;
         }
 
@@ -1119,7 +1270,7 @@ class BreakingChangesComparer
         }
         // If the API was already private (but not config), we don't need to do anything.
         if ($this->getVisibilityFromReflection($reflectionFrom) === 'private'
-            && (!is_a($reflectionFrom, PropertyReflection::class) || !$this->propertyIsConfig($reflectionFrom))
+            && (!($reflectionFrom instanceof PropertyApi) || !$this->propertyIsConfig($reflectionFrom))
         ) {
             return true;
         }
@@ -1127,7 +1278,7 @@ class BreakingChangesComparer
         // Check if API went missing
         if ($reflectionTo === null || $dataTo['file'] === null) {
             // Constructors don't need any actions if there were no params
-            if (is_a($reflectionFrom, MethodReflection::class)
+            if ($reflectionFrom instanceof MethodApi
                 && $name === '__construct'
                 && count($reflectionFrom->getParameters()) === 0
             ) {
@@ -1191,8 +1342,8 @@ class BreakingChangesComparer
      * Checks to see if the signature changed for an API (e.g. change of type or became `final`)
      */
     private function checkForSignatureChanges(
-        Reflection $reflectionFrom,
-        ?Reflection $reflectionTo,
+        Api $reflectionFrom,
+        ?Api $reflectionTo,
         array $data,
         string $module
     ): void {
@@ -1208,16 +1359,11 @@ class BreakingChangesComparer
         }
 
         // Check for type changes
-        if ($hintType !== null && $reflectionFrom->getHintAsString() !== $reflectionTo->getHintAsString()) {
-            $isIntersectionTypeFrom = method_exists($reflectionFrom, 'isIntersectionType') ? $reflectionFrom->isIntersectionType() : false;
-            $isIntersectionTypeTo = method_exists($reflectionTo, 'isIntersectionType') ? $reflectionTo->isIntersectionType() : false;
+        if ($hintType !== null && $reflectionFrom->getType() !== $reflectionTo->getType()) {
             $this->breakingChanges[$module][$hintType][$type][$ref] = [
                 ...$data,
-                BreakingChangesComparer::FROM => $this->getHintStringWithFQCN($reflectionFrom->getHint(), $isIntersectionTypeFrom),
-                BreakingChangesComparer::TO => $this->getHintStringWithFQCN($reflectionTo->getHint(), $isIntersectionTypeTo),
-                // Because of https://github.com/code-lts/doctum/issues/76 we can't always rely on the FQCN resolution above.
-                BreakingChangesComparer::FROM . 'Orig' => $reflectionFrom->getHintAsString(),
-                BreakingChangesComparer::TO . 'Orig' => $reflectionTo->getHintAsString(),
+                BreakingChangesComparer::FROM => $reflectionFrom->getType(),
+                BreakingChangesComparer::TO => $reflectionTo->getType(),
             ];
         }
 
@@ -1239,8 +1385,8 @@ class BreakingChangesComparer
      * Note that changing between undefined and `public` doesn't count as a breaking change.
      */
     private function checkForVisibilityChanges(
-        Reflection $reflectionFrom,
-        ?Reflection $reflectionTo,
+        Api $reflectionFrom,
+        ?Api $reflectionTo,
         array $data,
         string $module
     ): void {
@@ -1268,11 +1414,11 @@ class BreakingChangesComparer
     /**
      * Get the string deprecation message (excluding version number) if the API is deprecated.
      */
-    private function getDeprecationMessage(string $name, Reflection $reflection, array $data, string $module): string
+    private function getDeprecationMessage(string $name, Api $reflection, array $data, string $module): string
     {
         $type = $this->getTypeFromReflection($reflection);
         $ref = $this->getRefFromReflection($reflection);
-        $messagesArray = $reflection->getDeprecated();
+        $notices = $reflection->getDeprecationNotices();
 
         // Params don't get deprecation messages, and anything that isn't deprecated obviously won't have a message.
         if ($type === 'param' || !$reflection->isDeprecated()) {
@@ -1280,7 +1426,7 @@ class BreakingChangesComparer
         }
 
         // If there's no message at all, we need to add one.
-        if (empty($messagesArray)) {
+        if (empty($notices)) {
             $this->actionsToTake[$module][BreakingChangesComparer::ACTION_FIX_DEPRECATION][$type][$ref] = [
                 ...$data,
                 'message' => 'The deprecation annotation is missing a message.',
@@ -1289,7 +1435,7 @@ class BreakingChangesComparer
         }
 
         // There should only be one deprecation message.
-        if (count($messagesArray) > 1) {
+        if (count($notices) > 1) {
             $this->actionsToTake[$module][BreakingChangesComparer::ACTION_FIX_DEPRECATION][$type][$ref] = [
                 ...$data,
                 'message' => 'There are multiple deprecation notices for this API.',
@@ -1297,9 +1443,9 @@ class BreakingChangesComparer
             return '';
         }
 
-        $messageAsArray = $messagesArray[0];
-        if (preg_match('/^[0-9]+\.[0-9]+\.[0-9]+$/', $messageAsArray[0])) {
-            unset($messageAsArray[0]);
+        $messageAsArray = preg_split('/\s+/', trim($notices[0]), -1, PREG_SPLIT_NO_EMPTY);
+        if (!empty($messageAsArray) && preg_match('/^[0-9]+\.[0-9]+\.[0-9]+$/', $messageAsArray[0])) {
+            array_shift($messageAsArray);
         } else {
             // If the first item in the array isn't a version number, the deprecation is malformed
             // We'll assume the message is present without a version number, though.
@@ -1323,65 +1469,56 @@ class BreakingChangesComparer
     /**
      * Get the visibility of the API this reflection represents.
      */
-    private function getVisibilityFromReflection(Reflection $reflection): string
+    private function getVisibilityFromReflection(Api $reflection): string
     {
-        if ($reflection->isPrivate()) {
-            return 'private';
-        }
-        if ($reflection->isProtected()) {
-            return 'protected';
-        }
-        if ($reflection->isPublic()) {
-            return 'public';
-        }
-        return '';
+        return $reflection->getVisibility();
     }
 
     /**
      * Get a "type" reference for the API this reflection represents.
      */
-    private function getTypeFromReflection(Reflection $reflection): string
+    private function getTypeFromReflection(Api $reflection): string
     {
-        $reflectionClass = get_class($reflection);
-        return match ($reflectionClass) {
-            ClassReflection::class => 'class',
-            ParameterReflection::class => 'param',
-            MethodReflection::class => 'method',
-            ExtensionMethodReflection::class => 'method',
-            PropertyReflection::class => $this->propertyIsConfig($reflection) ? 'config' : 'property',
-            ExtensionConfigReflection::class => 'config',
-            ConstantReflection::class => 'const',
-            FunctionReflection::class => 'function',
-            default => throw new InvalidArgumentException("Unexpected reflection type: $reflectionClass"),
+        return match (true) {
+            $reflection instanceof ClassLikeApi => 'class',
+            $reflection instanceof ParameterApi => 'param',
+            $reflection instanceof MethodApi => 'method',
+            // Config copied from an extension is always config, even if the class isn't configurable.
+            $reflection instanceof PropertyApi => $reflection->getExtensionClass() !== null || $this->propertyIsConfig($reflection) ? 'config' : 'property',
+            $reflection instanceof ConstantApi, $reflection instanceof GlobalConstantApi => 'const',
+            $reflection instanceof EnumCaseApi => 'case',
+            $reflection instanceof FunctionApi => 'function',
+            default => throw new InvalidArgumentException('Unexpected reflection type: ' . get_class($reflection)),
         };
     }
 
     /**
      * Get a unique reference for the API this reflection represents to avoid collisions in array keys.
      */
-    private function getRefFromReflection(Reflection $reflection): string
+    private function getRefFromReflection(Api $reflection): string
     {
         $baseName = $reflection->getName();
-        if ($reflection instanceof ClassReflection) {
+        if ($reflection instanceof ClassLikeApi) {
             return $baseName;
         }
 
-        if ($reflection instanceof FunctionReflection) {
+        if ($reflection instanceof FunctionApi) {
             return "{$baseName}()";
         }
 
-        $reflectionClass = get_class($reflection);
-        $baseName = match ($reflectionClass) {
-            ExtensionMethodReflection::class => "::{$baseName}()",
-            MethodReflection::class => "::{$baseName}()",
-            PropertyReflection::class => "->{$baseName}",
-            ExtensionConfigReflection::class => "->{$baseName}",
-            ConstantReflection::class => "::{$baseName}",
-            ParameterReflection::class => "\${$baseName}",
-            default => throw new InvalidArgumentException("Unexpected reflection type: $reflectionClass"),
+        if ($reflection instanceof GlobalConstantApi) {
+            return $baseName;
+        }
+
+        $baseName = match (true) {
+            $reflection instanceof MethodApi => "::{$baseName}()",
+            $reflection instanceof PropertyApi => "->{$baseName}",
+            $reflection instanceof ConstantApi, $reflection instanceof EnumCaseApi => "::{$baseName}",
+            $reflection instanceof ParameterApi => "\${$baseName}",
+            default => throw new InvalidArgumentException('Unexpected reflection type: ' . get_class($reflection)),
         };
 
-        if ($reflection instanceof ParameterReflection) {
+        if ($reflection instanceof ParameterApi) {
             $function = $reflection->getFunction();
             if ($this->apiExists($function)) {
                 return $function->getName() . "({$baseName})";
@@ -1395,13 +1532,7 @@ class BreakingChangesComparer
             return $baseName;
         }
 
-        // Everything else should belong to a class, but if not just use the base name alone
-        $class = $reflection->getClass();
-        if (!$class) {
-            return $baseName;
-        }
-
-        return $class->getName() . $baseName;
+        return $reflection->getClass()->getName() . $baseName;
     }
 
     /**
@@ -1411,101 +1542,28 @@ class BreakingChangesComparer
     private function getModuleForFile(string $filePath): string
     {
         $regexPrefix = '#' . CloneCommand::DIR_CLONE. '/(?:' . BreakingChangesComparer::FROM . '|' . BreakingChangesComparer::TO . ')';
-        // Instead of trying to figure out which recipe the code from app/src came from, just accept it's from one of them.
-        if (preg_match($regexPrefix . '/app/src/#', $filePath)) {
-            return 'app/src/ dir (from one of the recipes)';
+        // Code in app/ can come from any recipe. Report it under one pseudo-module instead of finding its recipe.
+        if (preg_match($regexPrefix . '/app/#', $filePath)) {
+            return 'app/ dir (from one of the recipes)';
         }
         // Find the module name based on the vendor dir
         $regex = $regexPrefix . '/vendor/([^/]+/[^/]+)/#';
-        preg_match($regex, $filePath, $matches);
-        $module = $matches[1];
-        if (!$module) {
+        if (!preg_match($regex, $filePath, $matches)) {
             throw new LogicException("There is no module name identifiable in the path '$filePath'");
         }
-        return $module;
-    }
-
-    /**
-     * Get the string for a typehint including the FQCN of classes where appropriate.
-     * Note that Reflection::getHintAsString() ignores both intersection types and FQCN.
-     *
-     * @param HintReflection[] $hints
-     */
-    private function getHintStringWithFQCN(array $hints, bool $isIntersectionType): string
-    {
-        $hintParts = [];
-        foreach ($hints as $hint) {
-            $hintParts[] = (string) $hint->getName();
-        }
-        $separator = $isIntersectionType ? '&' : '|';
-        $x = implode($separator, $hintParts);
-        return $x;
-    }
-
-    /**
-     * Get the value a node represents as either a string or an array.
-     */
-    private function getDefaultValue(mixed $default, ClassReflection $class, bool $simplifyArray = true): string|array
-    {
-        // The values were encoded, then decoded as arrays. We need to re-encode then decode as node instances.
-        $decoder = new JsonDecoder();
-        /** @var Node|null $node */
-        $node = $decoder->decode(json_encode($default));
-        if (!$node) {
-            return 'null';
-        }
-        if ($node instanceof String_) {
-            return "'{$node->value}'";
-        }
-        if ($node instanceof Array_) {
-            $items = [];
-            foreach ($node->items as $item) {
-                $key = trim($this->getDefaultValue($item->key, $class), "'");
-                $value = $this->getDefaultValue($item->value, $class);
-                $items[$key] = $value;
-            }
-            return $items;
-        }
-        // ConstFetch seems to include null and bool values
-        if ($node instanceof ConstFetch) {
-            return $node->name->name ?? $node->name->toString();
-        }
-        if ($node instanceof ClassConstFetch) {
-            $class = $node->class->name ?? $node->class->toString();
-            $const = $node->name->name ?? $node->name->toString();
-            if ($const === 'class') {
-                return $class;
-            }
-            return "{$class}::{$const}";
-        }
-        if ($node instanceof LNumber || $node instanceof DNumber) {
-            return (string) $node->value;
-        }
-        if ($node instanceof Concat) {
-            return "'" . trim($this->getDefaultValue($node->left, $class), "'") . trim($this->getDefaultValue($node->right, $class), "'") . "'";
-        }
-        if ($node instanceof UnaryMinus) {
-            if ($node->expr instanceof DNumber || $node->expr instanceof LNumber) {
-                return '-' . $this->getDefaultValue($node->expr, $class);
-            }
-        }
-        if ($node instanceof Class_) {
-            return $class->getName();
-        }
-        $nodeClass = get_class($node);
-        throw new LogicException("Unexpected node type {$nodeClass} - need to add logic to handle this.");
+        return $matches[1];
     }
 
     /**
      * Check if API represented by this reflection actually exists
      */
-    private function apiExists(Reflection|false|null $reflection): bool
+    private function apiExists(?Api $reflection): bool
     {
         if (!$reflection) {
             return false;
         }
 
-        if (method_exists($reflection, 'getFile') && $reflection->getFile() === null) {
+        if ($reflection->getFile() === null) {
             return false;
         }
 
@@ -1515,7 +1573,7 @@ class BreakingChangesComparer
     /**
      * Check if a property is configuration
      */
-    private function propertyIsConfig(?PropertyReflection $property): bool
+    private function propertyIsConfig(?PropertyApi $property): bool
     {
         if (!$property) {
             return false;
@@ -1525,24 +1583,25 @@ class BreakingChangesComparer
         if (!$this->instanceOf($class, 'SilverStripe\Core\Extension') && !$this->hasTrait($class, 'SilverStripe\Core\Config\Configurable')) {
             return false;
         }
-        return $property->isPrivate() && $property->isStatic();
+        return $property->getVisibility() === 'private' && $property->isStatic();
     }
 
-    private function instanceOf(?ClassReflection $class, string $instanceOf): bool
+    private function instanceOf(?ClassLikeApi $class, string $instanceOf): bool
     {
         if (!$class) {
             return false;
         }
-        $hierarchy = [$class, ...$class->getParent(true)];
+        $hierarchy = [$class, ...$class->getParents()];
         foreach ($hierarchy as $candidate) {
             if ($candidate->getName() === $instanceOf) {
                 return true;
             }
         }
-        return false;
+        // The last parent might not be in the code base (e.g. the class it extends is in an unsupported module).
+        return end($hierarchy)->getParentName() === $instanceOf;
     }
 
-    private function hasTrait(?ClassReflection $class, string $traitName): bool
+    private function hasTrait(?ClassLikeApi $class, string $traitName): bool
     {
         if (!$class) {
             return false;

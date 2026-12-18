@@ -2,11 +2,11 @@
 
 namespace SilverStripe\DeprecationChecker\Render;
 
-use Doctum\Project;
-use Doctum\Version\Version;
 use InvalidArgumentException;
 use LogicException;
 use SilverStripe\DeprecationChecker\Compare\BreakingChangesComparer;
+use SilverStripe\DeprecationChecker\Model\ClassLikeApi;
+use SilverStripe\DeprecationChecker\Parse\CodeBase;
 use Symfony\Component\Filesystem\Path;
 use Twig\Environment;
 use Twig\Loader\FilesystemLoader;
@@ -22,13 +22,13 @@ class Renderer
 
     private array $metaDataTo;
 
-    private Project $parsedProject;
+    private CodeBase $codeBase;
 
-    public function __construct(array $metaDataFrom, array $metaDataTo, Project $parsedProject)
+    public function __construct(array $metaDataFrom, array $metaDataTo, CodeBase $codeBase)
     {
         $this->metaDataFrom = $metaDataFrom;
         $this->metaDataTo = $metaDataTo;
-        $this->parsedProject = $parsedProject;
+        $this->codeBase = $codeBase;
     }
 
     /**
@@ -36,7 +36,6 @@ class Renderer
      */
     public function render(array $breakingApiChanges, string $baseDir, string $filePath): void
     {
-        $this->parsedProject->switchVersion(new Version(BreakingChangesComparer::TO));
         $data = [
             'fromVersion' => $this->metaDataFrom['branch'],
             'toVersion' => $this->metaDataTo['branch'],
@@ -70,6 +69,7 @@ class Renderer
             'config' => [],
             'property' => [],
             'const' => [],
+            'case' => [],
             'function' => [],
             'param' => [],
         ];
@@ -79,11 +79,15 @@ class Renderer
                 'removed' => $apiTypeOrder,
                 'internal' => $apiTypeOrder,
                 'visibility' => $apiTypeOrder,
+                'writeVisibility' => $apiTypeOrder,
                 'returnType' => $apiTypeOrder,
                 'type' => $apiTypeOrder,
+                'backingType' => $apiTypeOrder,
+                'extends' => $apiTypeOrder,
+                'implements' => $apiTypeOrder,
                 'renamed' => [], // params only
                 'new' => [], // params only
-                'static' => [], //methods only
+                'static' => $apiTypeOrder,
                 'abstract' => $apiTypeOrder,
                 'final' => $apiTypeOrder,
                 'returnByRef' => $apiTypeOrder,
@@ -92,6 +96,7 @@ class Renderer
                 'variadic' => [], // params only
                 'default-array' => [], // properties only
                 'default' => $apiTypeOrder,
+                'value' => $apiTypeOrder,
                 'multirelational' => [], // has_one only
                 'through' =>  [], // many_many only
                 'through-data' =>  [], // many_many only
@@ -132,25 +137,33 @@ class Renderer
         $deprecationMessage = $apiData['message'] ?? null;
         $from = $this->normaliseChangedValue(
             $apiData[BreakingChangesComparer::FROM] ?? null,
-            $apiData[BreakingChangesComparer::FROM . 'Orig'] ?? null,
             $changeType,
             $apiType
         );
         $to = $this->normaliseChangedValue(
             $apiData[BreakingChangesComparer::TO] ?? null,
-            $apiData[BreakingChangesComparer::TO . 'Orig'] ?? null,
             $changeType,
             $apiType
         );
+        $ancestor = $this->normaliseChangedValue($apiData['ancestor'] ?? null, $changeType, $apiType);
         $overriddenOrSubclassed = $apiType === 'class' ? 'subclassed' : 'overridden';
+
+        $losesInterfaces = '';
+        if (!empty($apiData['losesInterfaces'])) {
+            $ancestorKind = $changeType === 'extends' ? 'class' : 'interface';
+            $losesInterfaces = ". This includes interfaces inherited through that $ancestorKind";
+        }
 
         // Make the message
         $message = match ($changeType) {
             'abstract' => ucfirst($apiTypeForMessage) . " $apiReference is now abstract",
             'internal' => ucfirst($apiTypeForMessage) . " $apiReference is now internal and should not be used",
+            'backingType' => "Changed backing type for $apiTypeForMessage $apiReference from $from to $to",
             'default' => "Changed default value for $apiTypeForMessage $apiReference from $from to $to",
             'default-array' => "Changed default value for $apiTypeForMessage $apiReference - array values have changed",
+            'extends' => ucfirst($apiTypeForMessage) . " $apiReference no longer extends $ancestor" . $losesInterfaces,
             'final' => ucfirst($apiTypeForMessage) . " $apiReference is now final and cannot be $overriddenOrSubclassed",
+            'implements' => ucfirst($apiTypeForMessage) . " $apiReference no longer " . ($apiTypeForMessage === ClassLikeApi::KIND_INTERFACE ? 'extends' : 'implements') . " $ancestor" . $losesInterfaces,
             'multirelational' => ucfirst($apiTypeForMessage) . " $apiReference is " . ($apiData['isNow'] ? 'now' : 'no longer') . ' multi-relational',
             'new' => "Added new $apiTypeForMessage $apiReference",
             'passByRef' => ucfirst($apiTypeForMessage) . " $apiReference is " . ($apiData['isNow'] ? 'now' : 'no longer') . ' passed by reference',
@@ -163,8 +176,10 @@ class Renderer
             'through' => ucfirst($apiTypeForMessage) . " $apiReference " . ($apiData['isNow'] ? 'now' : 'no longer') . ' uses a "through" model',
             'through-data' => "The \"through\" data for $apiTypeForMessage $apiReference has changed",
             'type' => "Changed type of $apiTypeForMessage $apiReference from $from to $to",
+            'value' => "Changed value for $apiTypeForMessage $apiReference from $from to $to",
             'variadic' => ucfirst($apiTypeForMessage) . " $apiReference is " . ($apiData['isNow'] ? 'now' : 'no longer') . ' variadic',
             'visibility' => "Changed visibility for $apiTypeForMessage $apiReference from $from to $to",
+            'writeVisibility' => "Changed write visibility for $apiTypeForMessage $apiReference from $from to $to",
         };
 
         // Add deprecation message if appropriate and available
@@ -188,22 +203,25 @@ class Renderer
     {
         // Regex uses example from https://www.php.net/manual/en/language.oop5.basic.php#language.oop5.basic.class
         // Captures any FQCN-looking string, plus optional const/method/property/config tacked on the end.
+        // A FQCN can also be followed by "()", for a function call or a "new" expression.
         // Note the quadrupal \\\\ is a regex match for a single \
-        $apiRegex = '/(?<class>[a-zA-Z_\x80-\xff][a-zA-Z0-9_\x80-\xff]*\\\\[^\s`:."\'&|-]+)(?<rest>(?:\.|::|->)[a-zA-Z0-9_-]+(?:\(\))?)?/';
+        $apiRegex = '/(?<class>[a-zA-Z_\x80-\xff][a-zA-Z0-9_\x80-\xff]*\\\\[^\s`:."\'&|()-]+)(?:(?<rest>(?:\.|::|->)[a-zA-Z0-9_-]+(?:\(\))?)|(?<call>\(\)))?/';
         return preg_replace_callback(
             $apiRegex,
             function(array $match) use ($backTickAsFallback, $classLinkOnly) {
                 $class = $match['class'];
-                $classReflection = $this->parsedProject->getClass($class);
-                // If that class doesn't exist (e.g. symfony class or removed in new version) just backtick the full reference.
+                $classReflection = $this->codeBase->getClass($class);
+                // If that class doesn't exist (e.g. a function, a symfony class or removed in new version),
+                // just backtick the full reference.
                 if (!$classReflection || $classReflection->getFile() === null) {
                     return $backTickAsFallback ? "`{$match[0]}`" : $match[0];
                 }
                 // Get the API reference
                 $rest = $match['rest'] ?? null;
+                $call = $match['call'] ?? '';
 
                 if ($classLinkOnly) {
-                    return $this->getApiReference('class', ['name' => $class]) . $rest;
+                    return $this->getApiReference('class', ['name' => $class]) . $rest . $call;
                 }
 
                 if ($rest) {
@@ -219,7 +237,7 @@ class Renderer
                         throw new LogicException("Unexpected API reference in deprecation notice: '{$match[0]}'");
                     }
                 }
-                return $this->getApiReference('class', ['name' => $class]);
+                return $this->getApiReference('class', ['name' => $class]) . $call;
             },
             $message
         );
@@ -262,7 +280,10 @@ class Renderer
             $shortName = $this->getShortClassName($className);
             return "[`{$shortName}.{$apiName}`](api:{$className}->{$apiName})";
         }
-        if ($apiType === 'const') {
+        if ($apiType === 'const' && ($apiData['class'] ?? null) === null) {
+            return "`{$apiName}`";
+        }
+        if ($apiType === 'const' || $apiType === 'case') {
             $className = $apiData['class'];
             if ($changeType === 'removed') {
                 return "`{$className}::{$apiName}`";
@@ -304,7 +325,7 @@ class Renderer
     /**
      * Normalise a value into a consistent representation for the changelog.
      */
-    private function normaliseChangedValue(?string $value, ?string $origValue, string $changeType, string $apiType): string
+    private function normaliseChangedValue(?string $value, string $changeType, string $apiType): string
     {
         if ($value && $changeType === 'renamed' && $apiType === 'param') {
             return "`\$$value`";
@@ -316,7 +337,7 @@ class Renderer
                 'type' => 'dynamic',
                 'returnType' => 'dynamic',
                 'visibility' => 'undefined',
-                'default' => 'none',
+                'default', 'backingType', 'value' => 'none',
                 default => '',
             };
         }
@@ -326,43 +347,16 @@ class Renderer
         // Get appropriate API links
         $valueWithLinks = $this->replaceClassWithApiLink($value, false, $classLinksOnly);
 
-        // If any class wasn't resolved into an API link and has a `|` or `&` in the type, assume $value is malformed and fall back to $origValue.
-        // See https://github.com/code-lts/doctum/issues/76 for why this is necessary.
-        $apiLinkRegex = '/\[`.+`\]\(api:.+\)/';
-        if (!preg_match($apiLinkRegex, $valueWithLinks) && str_contains($valueWithLinks, '\\') && (str_contains($valueWithLinks, '|') || str_contains($valueWithLinks, '&'))) {
-            $valueWithLinks = $origValue;
-        }
-
-        // For now BreakingChangesComparer provides only one of `|` or `&` so we don't need to worry about weird
-        // union/intersection combinations
-        $parts = explode('&', $valueWithLinks);
-        $separator = '&';
-        if (count($parts) === 1) {
-            $parts = explode('|', $valueWithLinks);
-            $separator = '|';
-        }
+        // Wrap backticks around the text between API links. This works for union, intersection, and DNF types.
+        // The links are captured, so they are at the odd indexes.
+        $parts = preg_split('/(\[`[^`]+`\]\(api:[^\s()]+(?:\(\))?\))/', $valueWithLinks, -1, PREG_SPLIT_DELIM_CAPTURE);
         $normalised = '';
-        $prevWasApiLink = false;
-        // Wrap backticks around all parts that aren't API links
-        foreach ($parts as $i => $type) {
-            $isFirst = $i === 0;
-            if (preg_match($apiLinkRegex, $type)) {
-                // $type is an API link
-                if (!$isFirst) {
-                    $normalised .= $separator . '`';
-                }
-                $normalised .= $type;
-                $prevWasApiLink = true;
-            } else {
-                if ($prevWasApiLink) {
-                    $normalised .= '`';
-                }
-                $normalised .= ($isFirst ? '`' : $separator) . $type;
-                $prevWasApiLink = false;
+        foreach ($parts as $i => $part) {
+            if ($i % 2 === 1) {
+                $normalised .= $part;
+            } elseif ($part !== '') {
+                $normalised .= '`' . $part . '`';
             }
-        }
-        if (!$prevWasApiLink) {
-            $normalised .= '`';
         }
         return $normalised;
     }

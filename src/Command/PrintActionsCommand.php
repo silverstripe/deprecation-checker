@@ -95,7 +95,10 @@ class PrintActionsCommand extends BaseCommand
             $className = $apiData['class'];
             return "`{$className}.{$apiName}` $apiTypeFriendly";
         }
-        if ($apiType === 'const') {
+        if ($apiType === 'const' && $apiData['class'] === null) {
+            return "`{$apiName}` $apiTypeFriendly";
+        }
+        if ($apiType === 'const' || $apiType === 'case') {
             $className = $apiData['class'];
             return "`{$className}::{$apiName}` $apiTypeFriendly";
         }

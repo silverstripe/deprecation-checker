@@ -3,15 +3,11 @@
 namespace SilverStripe\DeprecationChecker\Command;
 
 use Composer\Semver\VersionParser;
-use Doctum\Message;
-use Doctum\Parser\ParseError;
-use Doctum\Parser\Transaction;
-use Doctum\Project;
-use Doctum\Reflection\ClassReflection;
-use Doctum\Version\Version;
 use RuntimeException;
 use SilverStripe\DeprecationChecker\Compare\BreakingChangesComparer;
-use SilverStripe\DeprecationChecker\Parse\ParserFactory;
+use SilverStripe\DeprecationChecker\Parse\CodeBase;
+use SilverStripe\DeprecationChecker\Parse\CodeBaseFactory;
+use SilverStripe\DeprecationChecker\Parse\ParseProblem;
 use SilverStripe\DeprecationChecker\Render\Renderer;
 use SilverStripe\SupportedModules\BranchLogic;
 use SilverStripe\SupportedModules\MetaData;
@@ -35,11 +31,6 @@ class GenerateCommand extends BaseCommand
     public const string FILE_CHANGES = 'breaking-changes.json';
 
     public const string FILE_PARSE_ERRORS = 'parse-errors.json';
-
-    /**
-     * We don't care about missing `@param` tags for our purposes.
-     */
-    private const string IGNORE_PARSE_ERROR_REGEX = '/is missing a @param tag/';
 
     /**
      * Some information about the "from" version.
@@ -68,7 +59,7 @@ class GenerateCommand extends BaseCommand
 
     /**
      * Any errors that occurred during the parsing step
-     * @var ParseError[]
+     * @var ParseProblem[]
      */
     private array $parseErrors = [];
 
@@ -116,14 +107,14 @@ class GenerateCommand extends BaseCommand
         $this->findSupportedModules();
 
         // Parse PHP files in all relevant repositories
-        $project = $this->parseModules($dataDir);
+        $codeBases = $this->parseModules($dataDir);
         $parseWarning = $this->handleParseErrors($parseErrorFilePath);
         if ($parseWarning) {
             $warnings[] = $parseWarning;
         }
 
         // Compare versions to find breaking changes and actions needed
-        $this->findBreakingChanges($project, $dataDir);
+        $this->findBreakingChanges($codeBases[BreakingChangesComparer::FROM], $codeBases[BreakingChangesComparer::TO], $dataDir);
         if (!empty($this->actionsToTake)) {
             $numActions = $this->getActionsCount();
             $actionsFile = Path::join($dataDir, GenerateCommand::DIR_OUTPUT, GenerateCommand::FILE_ACTIONS);
@@ -141,7 +132,7 @@ class GenerateCommand extends BaseCommand
 
         // Render changelog chunk
         $this->output->writeln('Rendering...');
-        $renderer = new Renderer($this->metaDataFrom, $this->metaDataTo, $project);
+        $renderer = new Renderer($this->metaDataFrom, $this->metaDataTo, $codeBases[BreakingChangesComparer::TO]);
         $renderer->render($this->breakingApiChanges, $dataDir, $changelogPath);
         $this->output->writeln('Rendering complete.');
 
@@ -169,7 +160,7 @@ class GenerateCommand extends BaseCommand
             'flush',
             'f',
             InputOption::VALUE_NONE,
-            'Flushes parser and twig cache. Useful when developing this tool or after running <info>clone</info> again.'
+            'Flushes the twig cache. Useful when developing this tool.'
         );
         $this->setHelp('Also generates useful data e.g. actions that need to be taken to clean up existing deprecations.');
     }
@@ -229,60 +220,37 @@ class GenerateCommand extends BaseCommand
     }
 
     /**
-     * Parse the PHP code in the supported modules.
-     * If there are errors, they're stored in $this->parseErrors.
-     * The parsed result is represented by the returned project.
+     * Parse the PHP code in the supported modules for both versions.
+     * If there are problems, they're stored in $this->parseErrors.
+     *
+     * @return array<string, CodeBase> The "from" and "to" code bases, keyed by version
      */
-    private function parseModules(string $dataDir): Project
+    private function parseModules(string $dataDir): array
     {
         $this->output->writeln('Parsing modules...');
 
-        $factory = new ParserFactory($this->supportedModules, $dataDir);
-        $project = $factory->buildProject();
-
-        $project->parse(function (string $messageType, mixed $data) {
-            switch ($messageType) {
-                case Message::SWITCH_VERSION:
-                    /** @var Version $data */
-                    $this->output->writeln("Swapping to '{$data->getName()}'", OutputInterface::VERBOSITY_VERBOSE);
-                    break;
-                case Message::PARSE_CLASS:
-                    /**
-                     * @var int $step
-                     * @var int $steps
-                     * @var ClassReflection $class
-                     */
-                    list($step, $steps, $class) = $data;
-                    $this->output->writeln("Step {$step}/{$steps} - parsing '{$class->getName()}'", OutputInterface::VERBOSITY_VERBOSE);
-                    break;
-                case Message::PARSE_ERROR:
-                    // Note the error for later
-                    /** @var ParseError[] $data */
-                    $this->parseErrors = array_merge($this->parseErrors, $data);
-                    // If in debug mode, output the message now.
-                    $errorMessages = [];
-                    foreach ($data as $error) {
-                        $errorIsRelevant = !preg_match(GenerateCommand::IGNORE_PARSE_ERROR_REGEX, $error->getMessage());
-                        if ($errorIsRelevant && !$error->canBeIgnored()) {
-                            $errorMessages[] = "<fg=black;bg=yellow>Parse error in {$error->getFile()}:{$error->getLine()} - {$error->getMessage()}</>";
-                        }
-                    }
-                    $this->output->writeln($errorMessages, OutputInterface::VERBOSITY_DEBUG);
-                    break;
-                case Message::PARSE_VERSION_FINISHED:
-                    /** @var Transaction $data */
-                    $this->output->writeln('Finished parsing that version.', OutputInterface::VERBOSITY_VERBOSE);
-                    break;
-            }
-        });
-        $this->parseErrors = array_merge($this->parseErrors, $factory->getFinder()->getProblems());
+        $factory = new CodeBaseFactory($this->supportedModules, $dataDir);
+        $codeBases = [];
+        foreach ([BreakingChangesComparer::FROM, BreakingChangesComparer::TO] as $version) {
+            $this->output->writeln("Parsing '$version'", OutputInterface::VERBOSITY_VERBOSE);
+            $codeBases[$version] = $factory->create($version);
+            $this->output->writeln('Finished parsing that version.', OutputInterface::VERBOSITY_VERBOSE);
+        }
+        $this->parseErrors = $factory->getProblems();
+        // If in debug mode, output the problems now.
+        foreach ($this->parseErrors as $problem) {
+            $this->output->writeln(
+                "<fg=black;bg=yellow>Parse error in {$problem->getFile()}:{$problem->getLine()} - {$problem->getMessage()}</>",
+                OutputInterface::VERBOSITY_DEBUG
+            );
+        }
 
         $this->output->writeln('Parsing complete.');
-        return $project;
+        return $codeBases;
     }
 
     /**
-     * Store the relevant parse errors in a file, and return a message about them if there are any.
+     * Store the parse errors in a file, and return a message about them if there are any.
      */
     private function handleParseErrors(string $parseErrorFile): string
     {
@@ -291,34 +259,27 @@ class GenerateCommand extends BaseCommand
         }
         $parseErrors = [];
         foreach ($this->parseErrors as $error) {
-            if (preg_match(GenerateCommand::IGNORE_PARSE_ERROR_REGEX, $error->getMessage())) {
-                continue;
-            }
             $parseErrors[] = [
                 'message' => $error->getMessage(),
                 'file' => $error->getFile(),
                 'line' => $error->getLine(),
-                'tip' => $error->getTip(),
             ];
         }
-        if (!empty($parseErrors)) {
-            $filesystem = new Filesystem();
-            $filesystem->dumpFile($parseErrorFile, $this->jsonEncode($parseErrors));
-            $countParseErrors = count($parseErrors);
-            return "$countParseErrors parsing errors found. See '{$parseErrorFile}' for details.";
-        }
-        return '';
+        $filesystem = new Filesystem();
+        $filesystem->dumpFile($parseErrorFile, $this->jsonEncode($parseErrors));
+        $countParseErrors = count($parseErrors);
+        return "$countParseErrors parsing errors found. See '{$parseErrorFile}' for details.";
     }
 
     /**
      * Find all breaking changes, as well as any actions needed to improve output accuracy.
      */
-    private function findBreakingChanges(Project $parsedProject, string $dataDir): void
+    private function findBreakingChanges(CodeBase $from, CodeBase $to, string $dataDir): void
     {
         $this->output->writeln('Comparing API between versions...');
         $outputDir = Path::join($dataDir, GenerateCommand::DIR_OUTPUT);
         $comparer = new BreakingChangesComparer($this->output);
-        $comparer->compare($parsedProject);
+        $comparer->compare($from, $to);
         $this->actionsToTake = $comparer->getActionsToTake();
         $this->breakingApiChanges = $comparer->getBreakingChanges();
 
